@@ -1,10 +1,10 @@
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
 import os
-os.environ['TORCH_CUDA_ARCH_LIST'] = '9.0' # 设置 CUDA 架构, 9.0 for H100
-# os.environ.setdefault('MAX_JOBS', '8')  # 多核并行
-# os.environ.setdefault('CMAKE_GENERATOR', 'Ninja')  # 使用 Ninja
-# 获取 CUDA 安装路径
+os.environ['TORCH_CUDA_ARCH_LIST'] = '9.0'  # Set CUDA architectures (9.0 for H100)
+# os.environ.setdefault('MAX_JOBS', '8')  # Parallel build jobs
+# os.environ.setdefault('CMAKE_GENERATOR', 'Ninja')  # Use Ninja generator
+# CUDA installation path (can be overridden with CUDA_HOME or CUDA_PATH)
 cuda_home = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH') or '/usr/local/cuda'
 
 setup(

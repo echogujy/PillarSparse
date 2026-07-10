@@ -18,7 +18,7 @@ class PillarSparseSPMM(Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # 假设已经转置，即spmat_instance是对称的
+        # Assumes the matrix has been transposed, i.e., spmat_instance is symmetric
         pillar_offsets, pillar_metadata, pillar_values = ctx.saved_tensors
 
         # A^T * grad_output
@@ -42,7 +42,7 @@ class PillarSparseSPMM_FULL(Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # 假设已经转置，即spmat_instance是对称的
+        # Assumes the matrix has been transposed, i.e., spmat_instance is symmetric
         pillar_offsets, pillar_metadata, pillar_values,dense_x= ctx.saved_tensors
 
         # A^T * grad_output
@@ -64,7 +64,7 @@ class PillarSparseSDDMM(Function):
 
     @staticmethod
     def backward(ctx, grad_sp_output):
-        # 假设已经转置，即spmat_instance是对称的
+        # Assumes the matrix has been transposed, i.e., spmat_instance is symmetric
         pillar_offsets,pillar_metadata, pillar_values, dense_x, dense_y = ctx.saved_tensors
 
         grad_A_values = pillar_sddmm(pillar_offsets,pillar_metadata,

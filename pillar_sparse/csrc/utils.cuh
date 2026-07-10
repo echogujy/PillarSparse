@@ -44,16 +44,16 @@ constexpr int buffer_size = 2;
 
 template<typename T>
 struct GetVector2Type {
-    using type = T;  // 默认返回自身（非标量类型时）
+    using type = T;  // Default: return the same type (for non-scalar types)
 };
 
-// 特化 float
+// Specialization for float
 template<>
 struct GetVector2Type<float> {
     using type = float2;  // float → float2
 };
 
-// 特化 double
+// Specialization for double
 template<>
 struct GetVector2Type<double> {
     using type = double2;  // double → double2
@@ -61,16 +61,16 @@ struct GetVector2Type<double> {
 
 template<typename T>
 struct GetVector4Type {
-    using type = T;  // 默认返回自身（非标量类型时）
+    using type = T;  // Default: return the same type (for non-scalar types)
 };
 
-// 特化 float
+// Specialization for float
 template<>
 struct GetVector4Type<float> {
     using type = float4;  // float → float4
 };
 
-// 特化 double
+// Specialization for double
 template<>
 struct GetVector4Type<double> {
     using type = double4;  // double → double4

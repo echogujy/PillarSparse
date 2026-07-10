@@ -1,6 +1,6 @@
 # PillarSparse
 
-PillarSparse is a high-performance PyTorch extension implementing sparse matrix-matrix multiplication (SpMM) and sampled dense-dense matrix multiplication (SDDMM) customized for GPUs supporting Tensor Cores (NVIDIA SM90/GH200+). It features an autograd-supported GNN training interface, enabling backward pass gradient computations w.r.t both dense features and sparse values.
+PillarSparse is a high-performance PyTorch extension implementing sparse matrix-matrix multiplication (SpMM) and sampled dense-dense matrix multiplication (SDDMM) customized for GPUs supporting Tensor Cores (NVIDIA SM90+) with fast format convertor (on GPU). It features an autograd-supported GNN training interface, enabling backward pass gradient computations w.r.t both dense features and sparse values.
 
 ---
 
@@ -32,22 +32,33 @@ PillarSparse/
 ## Installation
 
 ### Prerequisites
-- Linux
-- NVIDIA GPU supporting SM90+ (e.g. H100, GH200)
-- CUDA Toolkit 12.0+
-- PyTorch 2.0+
 
-### Compilation & Reinstallation
-To compile the CUDA extensions and install the library, clean any existing build folders and install via `pip`:
+- Linux
+- NVIDIA GPU supporting SM90+ (e.g. H100, H20, GH200)
+- CUDA Toolkit 12.0+
+- PyTorch 2.0+ (install the wheel matching your CUDA)
+
+### Manual build
 
 ```bash
-# Activate virtual environment
-conda activate torch_210
+# Set CUDA architecture (example: H100 -> 9.0)
+export TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-9.0}
+# If CUDA is not in the default location, set CUDA_HOME
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
-# Uninstall previous installation, clean temporary build folders, and install
-pip uninstall -y PillarSparse
-rm -rf build/ *.egg-info/ dist/
-pip install -v --no-cache-dir --force-reinstall --no-build-isolation .
+# Install
+pip install --no-build-isolation .
+```
+
+### Troubleshooting
+
+- If the build cannot find CUDA headers or libraries, verify `CUDA_HOME` and ensure `nvcc` is on PATH.
+- Ensure the installed `torch` build is compatible with your system CUDA version.
+
+### Run tests
+
+```bash
+pytest tests
 ```
 
 ---
@@ -55,6 +66,7 @@ pip install -v --no-cache-dir --force-reinstall --no-build-isolation .
 ## Exposed Python APIs
 
 ### 1. Sparse Matrix Representation: `PillarCSRMatrix`
+
 The class `PillarCSRMatrix` stores sparse matrices in a custom Block-Pillar CSR format optimized for Tensor Core MMA operations.
 
 ```python
@@ -77,10 +89,13 @@ pcsr_mat = PillarCSRMatrix.load("matrix.pt", device="cuda:0")
 ---
 
 ### 2. Autograd GNN Training APIs
+
 These APIs are designed for GNN forward and backward training passes. They inherit from `torch.autograd.Function` and support backpropagation.
 
 #### `pillar_sparse_spmm(pillar_csr, dense_x)`
+
 Computes standard Sparse Matrix-Matrix Multiplication ($Y = A \cdot X$).
+
 - **Arguments:**
   - `pillar_csr` (`PillarCSRMatrix`): Sparse matrix $A$.
   - `dense_x` (`torch.Tensor`): Dense matrix $X$ of shape `[M, K]`.
@@ -97,7 +112,9 @@ out.backward(grad_output)
 ```
 
 #### `pillar_sparse_spmm_spgrad(pillar_csr, dense_x)`
+
 Computes Sparse Matrix-Matrix Multiplication ($Y = A \cdot X$) with support for sparse value gradients.
+
 - **Arguments:** Same as `pillar_sparse_spmm`.
 - **Gradients:** Supports backward gradients w.r.t **both** the dense input `dense_x` and the sparse matrix values (`pillar_csr.pcsr_values`). Useful when sparse edge weights are learnable GNN parameters.
 
@@ -117,7 +134,9 @@ print(pcsr_mat.pcsr_values.grad)
 ```
 
 #### `pillar_sparse_sddmm(pillar_csr, dense_x, dense_y)`
+
 Computes Sampled Dense-Dense Matrix Multiplication ($Z = (X \cdot Y^T) \odot A$) at the sparsity pattern defined by $A$.
+
 - **Arguments:**
   - `pillar_csr` (`PillarCSRMatrix`): Sparse matrix $A$.
   - `dense_x` (`torch.Tensor`): Dense matrix $X$ of shape `[M, K]`.
@@ -137,6 +156,7 @@ out_values.backward(grad_output_values)
 ---
 
 ### 3. Raw C++/CUDA Extension Operators
+
 If you do not need Autograd, you can invoke the underlying C++/CUDA operators directly for maximum inference performance:
 
 ```python
@@ -172,7 +192,9 @@ pillar_sparse.pillar_spmv_one(
 ---
 
 ## Running Tests
+
 Run the self-contained test suite via `pytest`:
+
 ```bash
 pytest tests/test_ops.py
 ```

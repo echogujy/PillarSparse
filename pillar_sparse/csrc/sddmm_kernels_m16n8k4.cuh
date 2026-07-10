@@ -134,7 +134,7 @@ __global__ void sddmm_pcsr_kernel_m16n8k4_ws_basic_padN(
     //  [2][mmaTileM][numConsumerWarps * warpTileTN_N / N_B_shift]
     floatT *shared_B_right_tile = reinterpret_cast<floatT *>(shared_mem);  
 
-    //  [mmaTileN][numConsumerWarps * warpTileTN_N / Ndims]  这个不需要双buffer，用一次就行
+    //  [mmaTileN][numConsumerWarps * warpTileTN_N / Ndims]  // This does not require a double buffer; single use is sufficient
     floatT *shared_B_left_tile = shared_B_right_tile + buffer_size * mmaTileM * N_B_shift;  
 
     __shared__ uint pillar_info[buffer_size][mmaTileM];

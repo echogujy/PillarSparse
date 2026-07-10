@@ -4,22 +4,22 @@
  *
  * PyTorch C++ / CUDA Extension
  *
- * 实现了 'csr_to_pcsr' 函数，该函数:
- * 1. 接受 PyTorch CSR 张量 (crow_indices, col_indices, values)。
- * 2. 自动检测张量是在 CPU 还是 CUDA。
- * 3. 分派到相应的 C++ (CPU) 或 CUDA (GPU) 实现。
- * 4. 返回 PCSR 格式的三个张量 (block_offsets, pillar_metadata, values)。
+ * Implements the 'csr_to_pcsr' converter function which:
+ * 1. Accepts PyTorch CSR tensors (crow_indices, col_indices, values).
+ * 2. Auto-detects whether tensors live on CPU or CUDA.
+ * 3. Dispatches to the corresponding C++ (CPU) or CUDA (GPU) implementation.
+ * 4. Returns three tensors representing the PCSR format
+ *    (block_offsets, pillar_metadata, values).
  * =================================================================
  */
 
-// --- 1. PyTorch 和 C++ (CPU) 头文件 ---
-#include <torch/extension.h> // PyTorch C++ 扩展的核心
-#include <vector>             // 用于 CPU std::vector
-#include <map>                // 用于 CPU std::map
-#include <algorithm>          // 用于 CPU std::min, std::sort
-#include <stdexcept>          // 用于 CPU std::runtime_error
-#include <chrono>            // 用于 CPU std::chrono::high_resolution_clock
-// --- 2. CUDA 和 Thrust (GPU) 头文件 ---
+#include <torch/extension.h> // Core for PyTorch C++ extensions
+#include <vector>             // std::vector for CPU paths
+#include <map>                // std::map for CPU paths
+#include <algorithm>          // std::min, std::sort
+#include <stdexcept>          // std::runtime_error
+#include <chrono>             // std::chrono::high_resolution_clock
+// --- CUDA and Thrust (GPU) headers ---
 #include <cuda_runtime.h>
 #include <thrust/device_vector.h>
 #include <thrust/sort.h>
