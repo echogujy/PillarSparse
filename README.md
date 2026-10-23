@@ -1,6 +1,8 @@
 # PillarSparse
 
-PillarSparse is a high-performance PyTorch extension implementing sparse matrix-matrix multiplication (SpMM) and sampled dense-dense matrix multiplication (SDDMM) customized for GPUs supporting Tensor Cores (NVIDIA SM90+) with fast format convertor (on GPU). It features an autograd-supported GNN training interface, enabling backward pass gradient computations w.r.t both dense features and sparse values.
+Paper: [PillarSparse: Rethinking Unstructured Sparse Formats for Tensor Cores](https://dl.acm.org/doi/10.1145/3770743.3804342) (DAC 2026)
+
+PillarSparse is a high-performance PyTorch extension implementing sparse matrix-matrix multiplication (SpMM) and sampled dense-dense matrix multiplication (SDDMM) customized for GPUs supporting Tensor Cores (NVIDIA SM90+) with fast format convertor (on GPU). It features an autograd-supported GNN training interface, enabling backward pass gradient computations w.r.t both dense features and sparse values. 
 
 ---
 
@@ -198,3 +200,28 @@ Run the self-contained test suite via `pytest`:
 ```bash
 pytest tests/test_ops.py
 ```
+
+## Citation
+
+Paper link: https://dl.acm.org/doi/10.1145/3770743.3804342
+
+If you find this work useful, please cite our paper:
+
+```bibtex
+@inproceedings{10.1145/3770743.3804342,
+  author = {Gu, Junyu and Wang, Jue and Xin, Zhikuang and Liang, Zhiqiang and Wang, Zongguo and Gao, Hongyu and Di, Peng and Wang, Yangang},
+  title = {PillarSparse: Rethinking Unstructured Sparse Formats for Tensor Cores},
+  year = {2026},
+  isbn = {9798400722547},
+  publisher = {Association for Computing Machinery},
+  address = {New York, NY, USA},
+  url = {https://doi.org/10.1145/3770743.3804342},
+  doi = {10.1145/3770743.3804342},
+  abstract = {Accelerating SpMM and SDDMM on Tensor Cores is vital for GNNs and HPC. Current methods suffer from severe bottlenecks, including multi-level pointer chasing, lack of metadata coalescing for vectorization, and high format conversion overhead. We propose PillarSparse with the Pillar CSR format. It organizes non-zeros into "Pillar" (non-zero column) units and uses metadata coalescing to pack all metadata into two integers. This design removes a pointer-chasing level, enables a single vectorized load, and allows a high-speed conversion algorithm using parallel primitives. The co-designed SpMM and SDDMM kernels use warp specialization producer-consumer pipeline and tensor memory accelerator for efficient execution. Experiments show competitive performance.},
+  booktitle = {Proceedings of the 63rd ACM/IEEE Design Automation Conference},
+  articleno = {575},
+  numpages = {7},
+  keywords = {GPU parallel algorithm, tensor cores, SpMM, SDDMM},
+  location = {Long Beach, CA, USA},
+  series = {DAC '26}
+}
