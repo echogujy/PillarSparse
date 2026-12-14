@@ -1,0 +1,4 @@
+recursive-include pillar_sparse/csrc *.cpp *.cu *.h *.cuh
+recursive-include docs *.md
+recursive-include tests *.py *.pt *.mtx
+include benchmarks/*.py benchmarks/data/Oregon-1.mtx tools/compile_smoke.py

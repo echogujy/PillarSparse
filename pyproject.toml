@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "PillarSparse"
+version = "0.1.0"
+description = "PillarCSR sparse operators for Triton and NVIDIA SM90"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "torch"]
+
+[project.optional-dependencies]
+triton = ["triton>=3.4"]
+test = ["pytest>=8.2"]
+
+[tool.setuptools.packages.find]
+include = ["pillar_sparse", "pillar_sparse.*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

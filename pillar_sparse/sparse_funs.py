@@ -81,10 +81,16 @@ class PillarSparseSDDMM(Function):
 
 
 
+def _check_native_block_rows(matrix):
+    if matrix.block_rows != 8:
+        raise ValueError("Native SM90 operators require PCSR with block_rows=8")
+
+
 def pillar_sparse_spmm(pillar_csr: PillarCSRMatrix, dense_x: torch.Tensor):
     """
         Autograd supported SPMM with PillarCSRMatrix
     """
+    _check_native_block_rows(pillar_csr)
     assert pillar_csr.device == dense_x.device, "Device mismatch between sparse matrix and dense tensor"
     pillar_offsets = pillar_csr.pcsr_block_offsets
     pillar_metadata = pillar_csr.pcsr_pillar_metadata
@@ -96,6 +102,7 @@ def pillar_sparse_spmm_spgrad(pillar_csr: PillarCSRMatrix, dense_x: torch.Tensor
     """
         Autograd supported SPMM (with sparse grads) with PillarCSRMatrix
     """
+    _check_native_block_rows(pillar_csr)
     assert pillar_csr.device == dense_x.device, "Device mismatch between sparse matrix and dense tensor"
     pillar_offsets = pillar_csr.pcsr_block_offsets
     pillar_metadata = pillar_csr.pcsr_pillar_metadata
@@ -107,6 +114,7 @@ def pillar_sparse_sddmm(pillar_csr: PillarCSRMatrix, dense_x: torch.Tensor, dens
     """
         Autograd supported SDDMM with PillarCSRMatrix
     """
+    _check_native_block_rows(pillar_csr)
     assert pillar_csr.device == dense_x.device == dense_y.device, "Device mismatch between sparse matrix and dense tensor"
     pillar_offsets = pillar_csr.pcsr_block_offsets
     pillar_metadata = pillar_csr.pcsr_pillar_metadata

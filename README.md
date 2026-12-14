@@ -1,200 +1,57 @@
 # PillarSparse
 
-PillarSparse is a high-performance PyTorch extension implementing sparse matrix-matrix multiplication (SpMM) and sampled dense-dense matrix multiplication (SDDMM) customized for GPUs supporting Tensor Cores (NVIDIA SM90+) with fast format convertor (on GPU). It features an autograd-supported GNN training interface, enabling backward pass gradient computations w.r.t both dense features and sparse values.
+PillarSparse stores unstructured sparse matrices in PillarCSR (PCSR). This branch integrates the Triton backend into the original PillarSparse Python package. Both backends use the same `pillar_sparse.PillarCSRMatrix` and checkpoint format.
 
----
+| Backend | Entry point | Use |
+|---|---|---|
+| Triton | `pillar_sparse.triton` | SpMM, sampled or weighted SDDMM, SpMV, sparse softmax and log-softmax |
+| Native SM90 | `pillar_sparse.pillar_spmm`, `pillar_sparse.pillar_sddmm` and the original autograd interfaces | CUDA implementation from the paper, including FP64 and training on symmetric inputs |
 
-## Directory Structure
+## Install and test
 
-```text
-PillarSparse/
-├── README.md               # Project documentation
-├── setup.py                # Build configuration
-├── pillar_sparse/          # Core Python package
-│   ├── __init__.py         # Package exports
-│   ├── pcsrmat.py          # PillarCSRMatrix format definition
-│   ├── sparse_funs.py      # Autograd-compatible GNN training functions
-│   └── csrc/               # CUDA and pybind11 sources
-│       ├── launcher.h
-│       ├── utils.cuh
-│       ├── pcsr_converter.cu
-│       ├── pillar_sparse_kernels.cu
-│       ├── pillar_sparse_wrapper.cpp
-│       ├── spmm_kernels_m16n8k4.cuh
-│       └── sddmm_kernels_m16n8k4.cuh
-└── tests/                  # Verification tests
-    ├── 1138_bus/           # Test dataset folder
-    └── test_ops.py         # Pytest verification suite
-```
-
----
-
-## Installation
-
-### Prerequisites
-
-- Linux
-- NVIDIA GPU supporting SM90+ (e.g. H100, H20, GH200)
-- CUDA Toolkit 12.0+
-- PyTorch 2.0+ (install the wheel matching your CUDA)
-
-### Manual build
+Use Python 3.10+ with the PyTorch and Triton builds for your GPU. On ROCm, use the Triton supplied for that PyTorch distribution. The default installation builds a Python package and uses Triton at runtime.
 
 ```bash
-# Set CUDA architecture (example: H100 -> 9.0)
-export TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-9.0}
-# If CUDA is not in the default location, set CUDA_HOME
-export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-
-# Install
-pip install --no-build-isolation .
+python -m pip install -e '.[test]'
+python -m pytest -q
+python benchmarks/bench_pillarsparse.py
 ```
 
-### Troubleshooting
+For an NVIDIA PyTorch environment that also needs upstream Triton, the installation extra is `.[triton,test]`. To include the original CUDA extensions, use `PILLARSPARSE_BUILD_CUDA=1 python -m pip install --no-build-isolation -e '.[test]'` with the CUDA toolkit and PyTorch already installed. [Native SM90 build and API](docs/native-sm90.md)
 
-- If the build cannot find CUDA headers or libraries, verify `CUDA_HOME` and ensure `nvcc` is on PATH.
-- Ensure the installed `torch` build is compatible with your system CUDA version.
-
-### Run tests
-
-```bash
-pytest tests
-```
-
----
-
-## Exposed Python APIs
-
-### 1. Sparse Matrix Representation: `PillarCSRMatrix`
-
-The class `PillarCSRMatrix` stores sparse matrices in a custom Block-Pillar CSR format optimized for Tensor Core MMA operations.
+## Use the Triton backend
 
 ```python
+from scipy.io import mmread
+import torch
+
 from pillar_sparse import PillarCSRMatrix
+from pillar_sparse.triton import spmm, sddmm
 
-# Convert from a SciPy CSR matrix (on CPU or CUDA)
-pcsr_mat, ms = PillarCSRMatrix.from_scipy(scipy_matrix, block_rows=8, device="cuda:0")
+m = mmread("tests/1138_bus/1138_bus.mtx").tocsr().astype("float32")
+a, _ = PillarCSRMatrix.from_scipy(m, device="cuda")
+x = torch.randn(m.shape[0], 37, device="cuda")
+y = torch.randn(m.shape[1], 37, device="cuda")
 
-# Convert from a native PyTorch Sparse CSR/COO tensor (utilizes high-performance CUDA converter)
-pcsr_mat, ms = PillarCSRMatrix.from_torch_sparse(torch_sparse_tensor, block_rows=8)
-
-# Convert back to a SciPy COO matrix (useful for validation)
-scipy_coo = pcsr_mat.to_scipy_coo()
-
-# Save/Load matrix components to file
-pcsr_mat.save("matrix.pt")
-pcsr_mat = PillarCSRMatrix.load("matrix.pt", device="cuda:0")
+out = spmm(a, y)                          # [M, 37]
+scores = sddmm(a, x, y, weighted=True)   # A[i,j] * dot(x[i], y[j]), in PCSR values order
 ```
 
----
+For a PyTorch sparse matrix on GPU, use `PillarCSRMatrix.from_torch_sparse(tensor)`. To reuse an existing PCSR checkpoint, use `PillarCSRMatrix.load(path, device="cuda")`. CUDA and ROCm PyTorch both use the `"cuda"` device name.
 
-### 2. Autograd GNN Training APIs
+The default storage block height is **8**, as in the paper implementation. To reproduce TriPillar's 16-row encoding, pass `block_rows=16` when creating a new matrix. Loading a checkpoint keeps its stored block height. The native kernels require 8-row PCSR. Triton selects its compute tile separately from the storage height.
 
-These APIs are designed for GNN forward and backward training passes. They inherit from `torch.autograd.Function` and support backpropagation.
+For callers migrating from `tri_pillar`, the operator import path is now `pillar_sparse.triton`. Calling `sddmm(a, x, y)` samples the dot product at each stored position. Pass `weighted=True` for the paper's weighted operator. The output in both cases follows the order of `a.pcsr_values`.
 
-#### `pillar_sparse_spmm(pillar_csr, dense_x)`
+## Development and verification
 
-Computes standard Sparse Matrix-Matrix Multiplication ($Y = A \cdot X$).
+| Location | Contents |
+|---|---|
+| `pillar_sparse/pcsrmat.py` | Shared storage, conversion entry points, validation and serialization |
+| `pillar_sparse/triton/` | PCSR conversion and Triton operators |
+| `pillar_sparse/csrc/`, `pillar_sparse/sparse_funs.py` | Original SM90 extensions and native autograd wrappers |
+| `tests/` | Operator and interoperability tests, including an 8-row checkpoint saved by commit `9690ab5` |
+| `benchmarks/` | PCSR benchmarks against PyTorch and the Oregon-1 input matrix |
+| `tools/compile_smoke.py` | Offline compilation for SM89, SM90, gfx942 and gfx1100 |
 
-- **Arguments:**
-  - `pillar_csr` (`PillarCSRMatrix`): Sparse matrix $A$.
-  - `dense_x` (`torch.Tensor`): Dense matrix $X$ of shape `[M, K]`.
-- **Gradients:** Supports backward gradients w.r.t the dense tensor `dense_x`.
-
-```python
-from pillar_sparse import pillar_sparse_spmm
-
-# Forward pass
-out = pillar_sparse_spmm(pcsr_mat, dense_x)
-
-# Backward pass (computes gradient w.r.t dense_x)
-out.backward(grad_output)
-```
-
-#### `pillar_sparse_spmm_spgrad(pillar_csr, dense_x)`
-
-Computes Sparse Matrix-Matrix Multiplication ($Y = A \cdot X$) with support for sparse value gradients.
-
-- **Arguments:** Same as `pillar_sparse_spmm`.
-- **Gradients:** Supports backward gradients w.r.t **both** the dense input `dense_x` and the sparse matrix values (`pillar_csr.pcsr_values`). Useful when sparse edge weights are learnable GNN parameters.
-
-```python
-from pillar_sparse import pillar_sparse_spmm_spgrad
-
-pcsr_mat.pcsr_values.requires_grad_(True)
-
-# Forward pass
-out = pillar_sparse_spmm_spgrad(pcsr_mat, dense_x)
-
-# Backward pass
-out.backward(grad_output)
-
-# Access gradients
-print(pcsr_mat.pcsr_values.grad)
-```
-
-#### `pillar_sparse_sddmm(pillar_csr, dense_x, dense_y)`
-
-Computes Sampled Dense-Dense Matrix Multiplication ($Z = (X \cdot Y^T) \odot A$) at the sparsity pattern defined by $A$.
-
-- **Arguments:**
-  - `pillar_csr` (`PillarCSRMatrix`): Sparse matrix $A$.
-  - `dense_x` (`torch.Tensor`): Dense matrix $X$ of shape `[M, K]`.
-  - `dense_y` (`torch.Tensor`): Dense matrix $Y$ of shape `[M, K]` (if shape is `[K, M]`, it is transposed automatically).
-- **Gradients:** Supports backward gradients w.r.t the dense inputs `dense_x`, `dense_y`, and the sparse values `pcsr_values`.
-
-```python
-from pillar_sparse import pillar_sparse_sddmm
-
-# Forward pass
-out_values = pillar_sparse_sddmm(pcsr_mat, dense_x, dense_y)
-
-# Backward pass
-out_values.backward(grad_output_values)
-```
-
----
-
-### 3. Raw C++/CUDA Extension Operators
-
-If you do not need Autograd, you can invoke the underlying C++/CUDA operators directly for maximum inference performance:
-
-```python
-import pillar_sparse
-
-# Raw SPMM
-out = pillar_sparse.pillar_spmm(
-    pcsr_mat.pcsr_block_offsets,
-    pcsr_mat.pcsr_pillar_metadata,
-    pcsr_mat.pcsr_values,
-    dense_x
-)
-
-# Raw SDDMM
-out_values = pillar_sparse.pillar_sddmm(
-    pcsr_mat.pcsr_block_offsets,
-    pcsr_mat.pcsr_pillar_metadata,
-    pcsr_mat.pcsr_values,
-    dense_x,
-    dense_y
-)
-
-# Raw SPMV (Implicit ones vector, i.e., computes row sums)
-out_vector = torch.zeros(M, 1, device=device)
-pillar_sparse.pillar_spmv_one(
-    pcsr_mat.pcsr_block_offsets,
-    pcsr_mat.pcsr_pillar_metadata,
-    pcsr_mat.pcsr_values,
-    out_vector
-)
-```
-
----
-
-## Running Tests
-
-Run the self-contained test suite via `pytest`:
-
-```bash
-pytest tests/test_ops.py
-```
+The Triton path has been run on an NVIDIA RTX 500 Ada Laptop (SM89) with PyTorch 2.8 and Triton 3.4. The encoder, SpMM and weighted SDDMM have also been compiled offline for SM90, gfx942 and gfx1100. Numerical and timing comparisons on those devices are pending. [PCSR design, measurements and development plan](docs/triton.md)

@@ -49,3 +49,6 @@ venv.bak/
 *.swo
 *~
 .DS_Store
+
+# Optional benchmark corpus
+benchmarks/data/extra/

@@ -9,15 +9,17 @@ import warnings
 # Suppress PyTorch Sparse CSR beta warning in pytest
 pytestmark = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta state")
 
-from pillar_sparse import (
-    PillarCSRMatrix,
-    pillar_spmm,
-    pillar_sddmm,
-    pillar_spmv_one,
-    pillar_sparse_spmm,
-    pillar_sparse_sddmm,
-    pillar_sparse_spmm_spgrad,
+from importlib.util import find_spec
+
+import pillar_sparse as ps
+from pillar_sparse import PillarCSRMatrix
+
+requires_native = pytest.mark.skipif(
+    find_spec("pillar_sparse.mm_kernel") is None or not torch.version.cuda
+    or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires the native SM90 extension and an SM90 GPU",
 )
+
 # Set random seeds for reproducibility
 np.random.seed(42)
 torch.manual_seed(42)
@@ -109,7 +111,7 @@ def test_pcsr_matrix_conversion():
         assert torch.equal(pcsr_mat.pcsr_pillar_metadata, pcsr_mat_torch.pcsr_pillar_metadata)
         assert torch.allclose(pcsr_mat.pcsr_values, pcsr_mat_torch.pcsr_values, atol=1e-5)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for kernel operators")
+@requires_native
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_pillar_spmm(dtype):
     """Verify raw CUDA SPMM operator against PyTorch's native sparse MM."""
@@ -126,7 +128,7 @@ def test_pillar_spmm(dtype):
     ref_out = torch.sparse.mm(torch_sp_mat, dense_x)
 
     # Pillar SPMM
-    pillar_out = pillar_spmm(
+    pillar_out = ps.pillar_spmm(
         pcsr_mat.pcsr_block_offsets,
         pcsr_mat.pcsr_pillar_metadata,
         pcsr_mat.pcsr_values,
@@ -137,7 +139,7 @@ def test_pillar_spmm(dtype):
     rtol = 1e-2 if dtype == torch.float32 else 1e-10
     assert torch.allclose(pillar_out, ref_out, rtol=rtol, atol=atol)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for kernel operators")
+@requires_native
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_pillar_sddmm(dtype):
     """Verify raw CUDA SDDMM operator against dense matrix reference."""
@@ -159,7 +161,7 @@ def test_pillar_sddmm(dtype):
     ref_pcsr_mat, _ = PillarCSRMatrix.from_torch_sparse(ref_out_sparse, block_rows=8)
 
     # Pillar SDDMM
-    pillar_out_values = pillar_sddmm(
+    pillar_out_values = ps.pillar_sddmm(
         pcsr_mat.pcsr_block_offsets,
         pcsr_mat.pcsr_pillar_metadata,
         pcsr_mat.pcsr_values,
@@ -171,7 +173,7 @@ def test_pillar_sddmm(dtype):
     rtol = 1e-2 if dtype == torch.float32 else 1e-10
     assert torch.allclose(pillar_out_values, ref_pcsr_mat.pcsr_values, rtol=rtol, atol=atol)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for kernel operators")
+@requires_native
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_pillar_spmv_one(dtype):
     """Verify raw CUDA SPMV operator (with implicit ones vector) against row sums."""
@@ -188,7 +190,7 @@ def test_pillar_spmv_one(dtype):
 
     # Pillar SPMV One
     pillar_out = torch.zeros(M, 1, device=device, dtype=dtype)
-    pillar_spmv_one(
+    ps.pillar_spmv_one(
         pcsr_mat.pcsr_block_offsets,
         pcsr_mat.pcsr_pillar_metadata,
         pcsr_mat.pcsr_values,
@@ -199,7 +201,7 @@ def test_pillar_spmv_one(dtype):
     rtol = 1e-2 if dtype == torch.float32 else 1e-10
     assert torch.allclose(pillar_out, ref_out, rtol=rtol, atol=atol)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for autograd tests")
+@requires_native
 def test_gnn_autograd_spmm():
     """Test PyTorch autograd-supported GNN SPMM function (forward & backward passes)."""
     device = torch.device('cuda:0')
@@ -218,7 +220,7 @@ def test_gnn_autograd_spmm():
     dense_x_ref = dense_x_pillar.clone().detach().requires_grad_(True)
 
     # 3. Forward Pass
-    out_pillar = pillar_sparse_spmm(pcsr_mat, dense_x_pillar)
+    out_pillar = ps.pillar_sparse_spmm(pcsr_mat, dense_x_pillar)
     out_ref = torch.sparse.mm(torch_sp_mat, dense_x_ref)
     assert torch.allclose(out_pillar, out_ref, rtol=1e-2, atol=1e-2)
 
@@ -229,7 +231,7 @@ def test_gnn_autograd_spmm():
 
     assert torch.allclose(dense_x_pillar.grad, dense_x_ref.grad, rtol=1e-2, atol=1e-2)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for autograd tests")
+@requires_native
 def test_gnn_autograd_spmm_spgrad():
     """Test PyTorch autograd-supported GNN SPMM with sparse gradients (forward & backward)."""
     device = torch.device('cuda:0')
@@ -250,7 +252,7 @@ def test_gnn_autograd_spmm_spgrad():
     dense_x_ref = dense_x_pillar.clone().detach().requires_grad_(True)
 
     # Forward Pass
-    out_pillar = pillar_sparse_spmm_spgrad(pcsr_mat, dense_x_pillar)
+    out_pillar = ps.pillar_sparse_spmm_spgrad(pcsr_mat, dense_x_pillar)
     out_ref = torch.mm(dense_a_ref, dense_x_ref)
     assert torch.allclose(out_pillar, out_ref, rtol=1e-2, atol=1e-2)
 
@@ -266,7 +268,7 @@ def test_gnn_autograd_spmm_spgrad():
     ref_grad_values_tensor = extract_pcsr_values_from_dense(pcsr_mat, dense_a_ref.grad)
     assert torch.allclose(pcsr_mat.pcsr_values.grad, ref_grad_values_tensor, rtol=1e-2, atol=1e-2)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for autograd tests")
+@requires_native
 def test_gnn_autograd_sddmm():
     """Test PyTorch autograd-supported GNN SDDMM function (forward & backward passes)."""
     device = torch.device('cuda:0')
@@ -287,7 +289,7 @@ def test_gnn_autograd_sddmm():
     dense_y_ref = dense_y_pillar.clone().detach().requires_grad_(True)
 
     # Forward
-    out_pillar_values = pillar_sparse_sddmm(pcsr_mat, dense_x_pillar, dense_y_pillar)
+    out_pillar_values = ps.pillar_sparse_sddmm(pcsr_mat, dense_x_pillar, dense_y_pillar)
     out_ref_dense = torch.mm(dense_x_ref, dense_y_ref.t()) * dense_a_ref
 
     # Map output pillar values back to dense for easy comparison
@@ -333,3 +335,14 @@ def test_gnn_autograd_sddmm():
     # Check sparse values gradient
     ref_grad_values_tensor = extract_pcsr_values_from_dense(pcsr_mat, dense_a_ref.grad)
     assert torch.allclose(pcsr_mat.pcsr_values.grad, ref_grad_values_tensor, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(find_spec("pillar_sparse.converter") is None, reason="requires the native converter")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=requires_native)])
+def test_native_converter(device):
+    m = get_test_matrix()
+    csr = to_torch_sparse_csr(m, device=device)
+    native, _ = PillarCSRMatrix.from_torch_sparse(csr, backend="native")
+    expected, _ = PillarCSRMatrix.from_scipy(m, device=device)
+    for field in ("pcsr_block_offsets", "pcsr_pillar_metadata", "pcsr_values"):
+        assert torch.equal(getattr(native, field), getattr(expected, field))
