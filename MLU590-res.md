@@ -76,3 +76,9 @@ DD 16 行配置的独立分段复测使用逐段同步，每段取四次中位�
 - 计时前和计时后再次调用，以已量化的输入在 CPU 上进行 FP64 全量参考计算。相对 L2、最大绝对误差除以参考最大绝对值均要求不超过 1e-5。JIT、主机传输、结构准备与输出重排均未计入算子耗时。预热后随机打乱执行顺序，每轮每种实现调用一次，前后同步，取五轮中位数。与 C500 连续多次调用的 Event 主表计时口径不同。
 - 这套 torch_mlu 在小矩阵探测中无法用 SparseCsrmlu 执行 BF16 的 torch.mm 配 FP32 输出或 sampled_addmm 配 FP32 mask。PyTorch 对照预存行列索引，SpMM 用 index_select 取特征、升至 FP32 乘权并 index_add_，SDDMM 取两组特征后升至 FP32 相乘求和。包含中间张量分配，尚未测试厂商原生稀疏库。
 - 直接传 CSR 行指针、列号、权值给 csr_to_pcsr，避开此环境的 crow_indices() 错误。MLU 的 grid.x 乘 num_warps 上限为 65535，DD 16 行原始调用要求 83732。按不超过 floor(65532 / num_warps) 个行块拆分调用，保持 PCSR 全局偏移，分批开销已计入。
+
+## 原始记录
+
+[六图逐轮计时与精度](benchmarks/results/mlu590-20261215/run.csv) · [转换方法逐轮对照](benchmarks/results/mlu590-20261215/ab.csv)
+
+第一份表中的 `pack` 行按结构和值精确匹配校验，误差列填 0。第二份表的 `scan` 和 `search` 使用相同的六张图，计时单位均为毫秒。
