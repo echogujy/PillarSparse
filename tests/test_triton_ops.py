@@ -3,6 +3,8 @@
 约定：所有**数值**对比都在 FP64 或 FP32 口径下比（不用 fp16 当基准），
 fp16 只用来验证"能跑且误差在预期量级"。
 """
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -81,6 +83,33 @@ def test_converter_dedup_and_duplicates():
 # --------------------------------------------------------------------------- #
 # SpMM
 # --------------------------------------------------------------------------- #
+@gpu
+def test_spmm_default_and_explicit_tiles():
+    m = make_matrix(23, 97, 12)
+    a, _ = PillarCSRMatrix.from_scipy(m, block_rows=8, device=DEV)
+    y = torch.randn(97, 256, device=DEV)
+    sm89 = torch.version.hip is None and torch.cuda.get_device_capability(y.device) == (8, 9)
+    # Numerical comparisons alone cannot tell which tile reached the kernel.
+    with patch("pillar_sparse.triton.ops.spmm_kernel") as kernel:
+        launch = kernel.__getitem__.return_value
+        spmm(a, y)
+        assert launch.call_args.kwargs["BC"] == (16 if sm89 else 32)
+        spmm(a, y, block_cols=64)
+        assert launch.call_args.kwargs["BC"] == 64
+        spmm(a, y[:, :64])
+        assert launch.call_args.kwargs["BC"] == 32
+        spmm(a, y, block_dim=64)
+        assert launch.call_args.kwargs["BC"] == 32
+        spmm(a, y.half())
+        assert launch.call_args.kwargs["BC"] == 32
+        a16, _ = PillarCSRMatrix.from_scipy(m, block_rows=16, device=DEV)
+        spmm(a16, y)
+        assert launch.call_args.kwargs["BC"] == 32
+        with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
+            spmm(a, y)
+            assert launch.call_args.kwargs["BC"] == 32
+
+
 @pytest.mark.parametrize("dt", [torch.float16, torch.float32])
 @gpu
 def test_spmm_vs_torch(dt):

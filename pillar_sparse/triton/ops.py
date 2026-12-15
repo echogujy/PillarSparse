@@ -76,7 +76,7 @@ def _num_blocks(pcsr):
 # SpMM
 # --------------------------------------------------------------------------- #
 def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
-         block_cols: int = 32, block_dim: int = 128, num_warps: int = 4,
+         block_cols: int | None = None, block_dim: int = 128, num_warps: int = 4,
          accum_dtype: torch.dtype = torch.float32, precision: str | None = None,
          out_dtype: torch.dtype = torch.float32,
          out: torch.Tensor | None = None) -> torch.Tensor:
@@ -84,14 +84,15 @@ def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
 
     Args:
         dense: ``(N, K)`` 稠密矩阵；它的 dtype 就是 mma 的输入 dtype。
-        block_cols: 一次处理多少个 pillar（= gemm 的 K 维）。必须是 2 的幂
-            （Triton 的 ``tl.arange`` 要求）。
+        block_cols: 一次处理的 pillar 数，显式指定时须为至少 16 的 2 的幂。
+            SM89 上 8 行 PCSR、宽度 256 的标准 FP32 配置默认用 16，其他配置用 32。
         block_dim: 每个 CTA 的输出列数（= gemm 的 N 维）。
         accum_dtype: mma 累积 dtype，**只能 fp32 或 fp16**（bf16 会编译失败）。
         precision: fp32 输入在 CUDA 上默认使用 "tf32x3"，ROCm 上使用 "ieee"。
         out_dtype: 输出 dtype（与累积 dtype 解耦）。
     """
-    _check_tiles(block_cols, block_dim)
+    cols = 32 if block_cols is None else block_cols
+    _check_tiles(cols, block_dim)
     M, N = pcsr.shape
     if dense.ndim != 2 or dense.shape[0] != N:
         raise ValueError(f"dense 的形状 {tuple(dense.shape)} 与 A 的列数 {N} 不符")
@@ -106,12 +107,17 @@ def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
     offsets, meta, vals = _block_arrays(pcsr)
     dn = dense.contiguous()
     prec = _resolve_precision(precision, dense.dtype)
+    if (block_cols is None and (pcsr.block_rows, K, block_dim, num_warps) == (8, 256, 128, 4)
+            and vals.dtype == dense.dtype == accum_dtype == out.dtype == torch.float32
+            and prec == "tf32x3" and torch.version.hip is None
+            and torch.cuda.get_device_capability(dense.device) == (8, 9)):
+        cols = 16
     grid = (_num_blocks(pcsr), triton.cdiv(K, block_dim))
     with torch.cuda.device(dense.device):
         spmm_kernel[grid](
             offsets, meta, vals, dn, out, M, N,
             dn.stride(0), dn.stride(1), out.stride(0), out.stride(1),
-            **_layout(pcsr), BC=block_cols, BD=block_dim, WIDTH=K,
+            **_layout(pcsr), BC=cols, BD=block_dim, WIDTH=K,
             IN_DTYPE=to_tl_dtype(dense.dtype), OUT_DTYPE=to_tl_dtype(accum_dtype),
             PREC=prec, num_warps=num_warps)
     return out
