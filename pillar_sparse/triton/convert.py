@@ -27,12 +27,27 @@ __all__ = ["csr_to_pcsr", "from_torch_csr_fast"]
 # Triton 原子编码
 # --------------------------------------------------------------------- #
 @triton.jit
+def _expand_rows(indptr, out, rows, nnz, BLOCK: tl.constexpr, STEPS: tl.constexpr):
+    """Find the first CSR row end greater than each edge index."""
+    edge = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    lo = tl.full([BLOCK], 0, tl.int32)
+    hi = tl.full([BLOCK], rows, tl.int32)
+    for _ in range(STEPS):
+        mid = lo + (hi - lo) // 2
+        end = tl.load(indptr + mid + 1, mask=mid < rows, other=2147483647)
+        lo = tl.where(end <= edge, mid + 1, lo)
+        hi = tl.where(end <= edge, hi, mid)
+    tl.store(out + edge, lo, mask=edge < nnz)
+
+
+@triton.jit
 def _atomic_encode_kernel(
     col_ptr, lr_ptr, blk_ptr, pid_ptr, start_ptr, meta_ptr, max_ptr, nnz,
-    VOB: tl.constexpr, CHECK: tl.constexpr, THREADS: tl.constexpr,
+    VOB: tl.constexpr, CHECK: tl.constexpr, THREADS: tl.constexpr, BASE: tl.constexpr = 0,
 ):
     """首元素写列号和低位偏移，每个非零元贡献一个互不重叠的高位。"""
-    off = tl.program_id(0) * THREADS + tl.arange(0, THREADS)
+    program = BASE + tl.program_id(0)
+    off = program * THREADS + tl.arange(0, THREADS)
     m = off < nnz
     lr = tl.load(lr_ptr + off, mask=m, other=0)
     pid = tl.load(pid_ptr + off, mask=m, other=0)
@@ -43,7 +58,7 @@ def _atomic_encode_kernel(
     start = tl.load(start_ptr + blk, mask=first, other=0)
     local = tl.where(first, off - start, 0)
     if CHECK:
-        tl.store(max_ptr + tl.program_id(0), tl.max(local, axis=0))
+        tl.store(max_ptr + program, tl.max(local, axis=0))
     dest = meta_ptr + pid.to(tl.int64) * 2
     col = tl.load(col_ptr + off, mask=first, other=0)
     tl.store(dest, col, mask=first)
@@ -60,10 +75,14 @@ def _encode_triton(col_s, lr_s, blk_s, pillar_id, num_pillars, starts, vob,
     grid = (triton.cdiv(nnz, threads),)
     check = nnz > (1 << vob)
     maxima = torch.empty(grid[0] if check else 1, device=dev, dtype=torch.int32)
-    with torch.cuda.device(dev):
-        _atomic_encode_kernel[grid](
-            col_s, lr_s, blk_s, pillar_id, starts, metadata, maxima, nnz,
-            VOB=vob, CHECK=check, THREADS=threads)
+    with getattr(torch, dev.type).device(dev):
+        # Keep global indices across launches, including a pillar spanning the split.
+        limit = 65532 // 4 if dev.type == "mlu" else grid[0]
+        for base in range(0, grid[0], limit):
+            batch = (min(grid[0] - base, limit),)
+            _atomic_encode_kernel[batch](
+                col_s, lr_s, blk_s, pillar_id, starts, metadata, maxima, nnz,
+                VOB=vob, CHECK=check, THREADS=threads, BASE=base)
     if check and maxima.max().item() >= (1 << vob):
         raise ValueError(f"行块内的 pillar 起始偏移超出 {vob} 位可表示范围")
     return metadata.view(torch.uint32)
@@ -146,10 +165,24 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
     boundaries = indptr[::block_rows]
     if num_rows % block_rows:
         boundaries = torch.cat((boundaries, indptr[-1:]))
-    blk_counts = boundaries[1:] - boundaries[:-1]
-
-    blk = torch.repeat_interleave(
-        torch.arange(num_blocks, device=dev, dtype=torch.int32), blk_counts, output_size=nnz)
+    if dev.type == "mlu":
+        # Coincident starts count empty rows. The extra slot absorbs trailing ones.
+        marks = torch.zeros(nnz + 1, dtype=torch.int32, device=dev)
+        marks.index_add_(0, indptr[:-1], torch.ones(num_rows, dtype=torch.int32, device=dev))
+        row = marks[:-1].cumsum(0, dtype=torch.int32) - 1
+        blk = row // block_rows
+        del marks
+    elif dev.type == "musa" and backend == "triton":
+        # Avoid two slow repeat_interleave calls on MUSA.
+        row = torch.empty(nnz, device=dev, dtype=torch.int32)
+        with torch.musa.device(dev):
+            _expand_rows[(triton.cdiv(nnz, 256),)](
+                indptr.contiguous(), row, num_rows, nnz, BLOCK=256, STEPS=num_rows.bit_length())
+        blk = row // block_rows
+    else:
+        blk_counts = boundaries[1:] - boundaries[:-1]
+        blk = torch.repeat_interleave(
+            torch.arange(num_blocks, device=dev, dtype=torch.int32), blk_counts, output_size=nnz)
 
     # 2) 一次稳定排序，键只要 (blk, col)：CSR 是行主序，同一个 (blk, col) 组内
     #    的元素天然按 local_row 升序，稳定排序会保住它 —— 所以 lr 不必进键，
@@ -164,8 +197,12 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
     key_s, order = torch.sort(key, stable=True)
     del key
     # lr 刻意放到排序之后再构造（实测峰值就在排序那一步）
-    lr = torch.repeat_interleave(
-        (torch.arange(num_rows, device=dev, dtype=torch.int32) % block_rows), counts, output_size=nnz)
+    if dev.type == "mlu" or (dev.type == "musa" and backend == "triton"):
+        lr = row % block_rows
+        del row
+    else:
+        lr = torch.repeat_interleave(
+            (torch.arange(num_rows, device=dev, dtype=torch.int32) % block_rows), counts, output_size=nnz)
     lr_s_all = lr[order]
     val_s_all = values[order]
 

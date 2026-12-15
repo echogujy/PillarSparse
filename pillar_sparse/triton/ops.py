@@ -27,6 +27,8 @@ import torch
 import triton
 
 from ..pcsrmat import PillarCSRMatrix, offset_mask, value_offset_bits
+from .configs import spmm_batches, spmm_config
+from .grouped import grouped_spmm_kernel
 from .kernels import (spmm_kernel, spmv_kernel, sddmm_kernel,
                       softmax_dim1_kernel, to_tl_dtype)
 
@@ -51,11 +53,11 @@ def _block_arrays(pcsr):
             pcsr.pcsr_values.contiguous())
 
 
-def _check_device(pcsr, *inputs):
+def _check_device(pcsr, *inputs, devices=("cuda",)):
     device = pcsr.pcsr_values.device
     arrays = (pcsr.pcsr_block_offsets, pcsr.pcsr_pillar_metadata, *inputs)
-    if device.type != "cuda" or any(t.device != device for t in arrays):
-        raise ValueError("PillarCSR 与算子输入和输出必须位于同一 CUDA/ROCm GPU")
+    if device.type not in devices or any(t.device != device for t in arrays):
+        raise ValueError("PillarCSR 与算子输入和输出必须位于同一受支持的设备")
 
 
 def _resolve_precision(precision, in_dtype):
@@ -81,7 +83,8 @@ def _num_blocks(pcsr):
 # SpMM
 # --------------------------------------------------------------------------- #
 def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
-         block_cols: int | None = None, block_dim: int = 128, num_warps: int = 4,
+         block_cols: int | None = None, block_dim: int = 128, num_warps: int | None = None,
+         group_size: int | None = None,
          accum_dtype: torch.dtype = torch.float32, precision: str | None = None,
          out_dtype: torch.dtype = torch.float32,
          out: torch.Tensor | None = None) -> torch.Tensor:
@@ -90,7 +93,10 @@ def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
     Args:
         dense: ``(N, K)`` 稠密矩阵；它的 dtype 就是 mma 的输入 dtype。
         block_cols: 一次处理的 pillar 数，显式指定时须为至少 16 的 2 的幂。
-            SM89 上 8 行 PCSR、宽度 256 的标准 FP32 配置默认用 16，其他配置用 32。
+            SM89 上 8 行 PCSR、宽度 256 的标准 FP32 配置默认用 16，通用内核其他配置用 32。
+        group_size: None 自动选择，0 强制原版，1/2/4/8 指定每组行块数。
+            分组内核要求 PCSR16、BF16 权值与输入、宽度 128 和 FP32 累加与连续输出。
+            显式指定 block_cols 或 num_warps 时，需同时指定正的 group_size 才启用分组。
         block_dim: 每个 CTA 的输出列数（= gemm 的 N 维）。
         accum_dtype: mma 累积 dtype，**只能 fp32 或 fp16**（bf16 会编译失败）。
         precision: fp32 输入在 NVIDIA 上默认使用 "tf32x3"，ROCm 和 MACA 上使用 "ieee"。
@@ -106,25 +112,37 @@ def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
            if out is None else out)
     if out.shape != (M, K):
         raise ValueError(f"out 的形状应为 {(M, K)}")
-    _check_device(pcsr, dense, out)
+    _check_device(pcsr, dense, out, devices=("cuda", "mlu", "musa"))
+    group, cols, num_warps = spmm_config(
+        pcsr, dense, out, accum_dtype, group_size, block_cols, block_dim, num_warps)
     if out.numel() == 0:
         return out
     offsets, meta, vals = _block_arrays(pcsr)
     dn = dense.contiguous()
-    prec = _resolve_precision(precision, dense.dtype)
-    if (block_cols is None and (pcsr.block_rows, K, block_dim, num_warps) == (8, 256, 128, 4)
+    prec = (_resolve_precision(precision, dense.dtype) if dense.device.type == "cuda"
+            else (precision or "ieee") if dense.dtype == torch.float32 else "")
+    if (dense.device.type == "cuda" and block_cols is None and (pcsr.block_rows, K, block_dim, num_warps) == (8, 256, 128, 4)
             and vals.dtype == dense.dtype == accum_dtype == out.dtype == torch.float32
             and prec == "tf32x3" and torch.version.hip is None
             and torch.cuda.get_device_capability(dense.device) == (8, 9)):
         cols = 16
-    grid = (_num_blocks(pcsr), triton.cdiv(K, block_dim))
-    with torch.cuda.device(dense.device):
-        spmm_kernel[grid](
-            offsets, meta, vals, dn, out, M, N,
-            dn.stride(0), dn.stride(1), out.stride(0), out.stride(1),
-            **_layout(pcsr), BC=cols, BD=block_dim, WIDTH=K,
-            IN_DTYPE=to_tl_dtype(dense.dtype), OUT_DTYPE=to_tl_dtype(accum_dtype),
-            PREC=prec, num_warps=num_warps)
+    width_tiles = triton.cdiv(K, block_dim)
+    with getattr(torch, dense.device.type).device(dense.device):
+        for start, count in spmm_batches(dense.device, _num_blocks(pcsr), group, width_tiles, num_warps):
+            row = start * pcsr.block_rows
+            off = offsets[start:] if start else offsets
+            dst = out[row:] if row else out
+            if group:
+                grouped_spmm_kernel[(triton.cdiv(count, group),)](
+                    off, meta, vals, dn, dst, M - row, count,
+                    G=group, C=cols, num_warps=num_warps)
+            else:
+                spmm_kernel[(count, width_tiles)](
+                    off, meta, vals, dn, dst, M - row, N,
+                    dn.stride(0), dn.stride(1), out.stride(0), out.stride(1),
+                    **_layout(pcsr), BC=cols, BD=block_dim, WIDTH=K,
+                    IN_DTYPE=to_tl_dtype(dense.dtype), OUT_DTYPE=to_tl_dtype(accum_dtype),
+                    PREC=prec, num_warps=num_warps)
     return out
 
 

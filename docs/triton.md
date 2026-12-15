@@ -14,9 +14,42 @@ Triton 通用 SpMM 直接计算 `tl.dot(sp, dn, acc)`。`sp` 的两个维度是�
 
 前向计算支持 FP16、BF16、FP32 稠密输入，默认 FP32 累加。SpMM 默认输出 FP32，SDDMM 默认输出第一项稠密输入的 dtype，可指定 `out_dtype=torch.float32`。FP32 点积在 CUDA 路径默认取 `tf32x3`，在 HIP 路径默认取 `ieee`。带权 SDDMM 在写回 PCSR values 前乘以原稀疏权值。
 
-在 SM89 上，`spmm(a, y)` 对 8 行 PCSR、特征宽度 256 的 FP32 计算默认使用 `(block_cols, block_dim, num_warps) = (16, 128, 4)`。这条规则适用于 FP32 权值、稠密输入、累加和输出，以及默认的 `tf32x3` 点积。其他场景省略 `block_cols` 时取 32，包括单独调整 `block_dim` 或 `num_warps` 的情形。可用 `spmm(a, y, block_cols=32)` 复现原配置。
+在 SM89 上，`spmm(a, y)` 对 8 行 PCSR、特征宽度 256 的 FP32 计算默认使用 `(block_cols, block_dim, num_warps) = (16, 128, 4)`。这条规则适用于 FP32 权值、稠密输入、累加和输出，以及默认的 `tf32x3` 点积。通用内核的其他场景省略 `block_cols` 时取 32，包括单独调整 `block_dim` 或 `num_warps` 的情形。可用 `spmm(a, y, block_cols=32)` 复现原配置。
 
 PyTorch 转换的 `backend="auto"` 在 CPU 上使用 SciPy，在带 Triton 的 GPU 安装中使用 Triton。在仅装有原生扩展的 GPU 环境中可以调用原生转换器。显式 `backend="native"` 选择论文实现，`"torch"` 使用 GPU 上的 torch scatter 编码，`"scipy"` 在 CPU 构造结果。原版 raw CUDA API 使用 8 行编码及 int32 行块游标。
+
+## 分组 SpMM
+
+`pillar_sparse.triton.spmm` 复用 PCSR 的三个数组。每个 program 合并 G 个相邻行块，
+根据块结束游标确定每个 pillar 的归属。列号直接取自 metadata，行号由块号和位图恢复。
+先在 16 行内解码权值，再在其他行块的位置补零。G=1 编译时省去归属计算和补零。
+G 增大可减少 program 数量，也会增加补零计算和片上存储需求。
+
+- `spmm(a, y)` 在 MLU590 的适用输入上选 G=8、C=256、1 warp。其他设备保留原来的默认路径。
+- `spmm(a, y, group_size=0)` 强制通用内核。原有的显式 `block_cols` 或 `num_warps` 调优调用也保留原路径。
+- `spmm(a, y, group_size=2, block_cols=32)` 选择分组内核。G 可取 1、2、4、8，显式分组时 C 默认 32，MLU 默认 1 warp，其他设备 4 warps。显式选择过大的 tile 可能超出硬件资源限制。
+- 分组要求 16 行 PCSR、int32 游标、uint32 metadata、BF16 权值和特征、特征宽度与 block_dim 均为 128、FP32 累加和连续 FP32 输出。每个张量小于 2 GiB。显式分组遇到不匹配的输入会报错，自动模式回退到通用内核。
+- 分组针对有限数值的前向计算，所有稀疏权值都参与读取。MLU 和 MUSA 的适配范围为原始 CSR 数组转换及 SpMM。导入对应的 `torch_mlu` 或 `torch_musa` 注册设备后，可绕过对原生稀疏张量接口的依赖。
+
+```python
+from pillar_sparse.triton import PillarCSRMatrix, csr_to_pcsr, spmm
+
+# rp, ci, v 是 CSR 行指针、列号和 FP32 权值。y 是设备上的 BF16 特征。
+off, meta, val, _ = csr_to_pcsr(rp, ci, v, m, n, block_rows=16, device=y.device)
+a = PillarCSRMatrix(shape=(m, n), nnz=val.numel(), block_rows=16,
+                    pcsr_block_offsets=off, pcsr_pillar_metadata=meta,
+                    pcsr_values=val.bfloat16())
+z = spmm(a, y)
+```
+
+在仓库根目录选择一张可见卡。将 DEVICE 设为 cuda、mlu 或 musa，将 DATA 指向
+`fetch_dac2026.py` 准备的含 manifest.csv 的目录。测试使用 6 张图和 7 轮随机顺序的单次同步计时，
+输出文件需为新路径。可用 `--graphs DD` 缩小范围，或用 `--defaults-only` 只对比通用内核和自动选择。
+
+```bash
+PYTHONPATH=. PILLAR_TEST_DEVICE="$DEVICE" python tests/test_grouped_spmm.py
+PYTHONPATH=. python benchmarks/bench_grouped_spmm.py --device "$DEVICE" --data "$DATA" --output scan.jsonl
+```
 
 ## 正确性与测量
 
