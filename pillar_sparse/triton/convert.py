@@ -1,20 +1,9 @@
 """CSR -> PillarCSR 的 **GPU 转换器**。
 
-三步，前两步在 torch 上、第 2 步的核心在 Triton：
-
-1. **展开 + 排序（torch）**：CSR 本身已经按行块分好组了（第 b 块 =
-   ``indptr[R*b : R*(b+1)]`` 连续区间），所以"按 block 分组"不需要排序；
-   只剩"块内按列"，一次 ``torch.sort``（CUB radix）解决。键只要 ``(blk, col)``
-   —— 稳定排序会保住 CSR 天然的 ``local_row`` 升序，所以键能压到 **int32**。
-2. **原子编码（Triton）**：一趟扫描同时产出
-   * ``bitmap``：``atomic_add(bitmap[pid], 1 << lr)``（同 pillar 内每个 bit 只置
-     一次，所以 add ≡ or；Triton 也没有 ``atomic_or``，但有 ``atomic_add``/``min``）
-   * ``first``：``atomic_min(first[pid], idx)``
-   * ``blk_first``：``atomic_min(blk_first[blk], idx)``
-3. **组装**：``block_offsets`` / ``metadata`` / ``values``。
-
-**为什么第 1 步不放进 kernel**：分组其实不需要排序（CSR 天然有序），只有"块内按列"
-要排 —— 而这是个 CUB radix sort 能一次做完的活。用 Triton 手写分段排序没有收益。
+先按 (行块, 列) 稳定排序，合并重复坐标，再对 pillar 边界做前缀和。
+行块内排序不会改变块的起止位置，因此可以直接从 CSR 行指针得到
+每个块的 value 边界，并在这些位置读取累计 pillar 数。
+Triton 将列号、块内偏移和行位图直接写入最终的 metadata。
 
 ``backend="torch"`` 走等价的 ``scatter_add_`` / ``scatter_reduce_``（不需要
 写 kernel，作为对照与兜底），两者结果**逐位一致**（有测试覆盖）。
@@ -39,38 +28,45 @@ __all__ = ["csr_to_pcsr", "from_torch_csr_fast"]
 # --------------------------------------------------------------------- #
 @triton.jit
 def _atomic_encode_kernel(
-    lr_ptr, blk_ptr, pid_ptr, bitmap_ptr, first_ptr, blk_first_ptr, nnz,
-    THREADS: tl.constexpr,
+    col_ptr, lr_ptr, blk_ptr, pid_ptr, start_ptr, meta_ptr, max_ptr, nnz,
+    VOB: tl.constexpr, CHECK: tl.constexpr, THREADS: tl.constexpr,
 ):
-    """一趟扫描产出 bitmap 与 pillar/block 的首个排序下标。
-
-    三个输出需由调用方预先初始化：bitmap=0、first=INT32_MAX、blk_first=INT32_MAX。
-    """
+    """首元素写列号和低位偏移，每个非零元贡献一个互不重叠的高位。"""
     off = tl.program_id(0) * THREADS + tl.arange(0, THREADS)
     m = off < nnz
     lr = tl.load(lr_ptr + off, mask=m, other=0)
-    blk = tl.load(blk_ptr + off, mask=m, other=0)
     pid = tl.load(pid_ptr + off, mask=m, other=0)
-    one = tl.full([THREADS], 1, tl.int32)
-    tl.atomic_add(bitmap_ptr + pid, one << lr, mask=m)
-    tl.atomic_min(first_ptr + pid, off, mask=m)
-    tl.atomic_min(blk_first_ptr + blk, off, mask=m)
+    # 前一个元素可能位于另一个 program 中，必须按全局位置判断。
+    prev = tl.load(pid_ptr + off - 1, mask=m & (off > 0), other=-1)
+    first = m & (pid != prev)
+    blk = tl.load(blk_ptr + off, mask=first, other=0)
+    start = tl.load(start_ptr + blk, mask=first, other=0)
+    local = tl.where(first, off - start, 0)
+    if CHECK:
+        tl.store(max_ptr + tl.program_id(0), tl.max(local, axis=0))
+    dest = meta_ptr + pid.to(tl.int64) * 2
+    col = tl.load(col_ptr + off, mask=first, other=0)
+    tl.store(dest, col, mask=first)
+    bits = tl.full([THREADS], 1, tl.int32) << (lr + VOB)
+    # 去重保证每个位只出现一次，低位偏移只由首元素贡献。
+    tl.atomic_add(dest + 1, bits | local, mask=m)
 
 
-def _encode_triton(col_s, lr_s, blk_s, pillar_id, num_pillars, num_blocks, vob,
+def _encode_triton(col_s, lr_s, blk_s, pillar_id, num_pillars, starts, vob,
                    threads: int = 256):
     dev = col_s.device
-    bitmap = torch.zeros(num_pillars, device=dev, dtype=torch.int32)
-    first = torch.full((num_pillars,), _INT32_MAX, device=dev, dtype=torch.int32)
-    blk_first = torch.full((num_blocks,), _INT32_MAX, device=dev, dtype=torch.int32)
-    nnz = int(lr_s.numel())
-    if nnz:
-        grid = (triton.cdiv(nnz, threads),)
-        with torch.cuda.device(dev):
-            _atomic_encode_kernel[grid](
-                lr_s.contiguous(), blk_s.contiguous(), pillar_id.contiguous(),
-                bitmap, first, blk_first, nnz, THREADS=threads)
-    return _assemble(col_s, blk_s, first, blk_first, bitmap, vob), bitmap
+    nnz = lr_s.numel()
+    metadata = torch.zeros((num_pillars, 2), device=dev, dtype=torch.int32)
+    grid = (triton.cdiv(nnz, threads),)
+    check = nnz > (1 << vob)
+    maxima = torch.empty(grid[0] if check else 1, device=dev, dtype=torch.int32)
+    with torch.cuda.device(dev):
+        _atomic_encode_kernel[grid](
+            col_s, lr_s, blk_s, pillar_id, starts, metadata, maxima, nnz,
+            VOB=vob, CHECK=check, THREADS=threads)
+    if check and maxima.max().item() >= (1 << vob):
+        raise ValueError(f"行块内的 pillar 起始偏移超出 {vob} 位可表示范围")
+    return metadata.view(torch.uint32)
 
 
 def _encode_torch(col_s, lr_s, blk_s, pillar_id, num_pillars, num_blocks, vob):
@@ -102,7 +98,7 @@ def _assemble(col_s, blk_s, first, blk_first, bitmap, vob):
     f = first.long()
     blk_of_pillar = blk_s[f]
     local_offset = first - blk_first[blk_of_pillar.long()]
-    if col_s.numel() > (1 << vob) and torch.any(local_offset >= (1 << vob)):
+    if col_s.numel() > (1 << vob) and local_offset.max().item() >= (1 << vob):
         raise ValueError(f"行块内的 pillar 起始偏移超出 {vob} 位可表示范围")
     packed = ((bitmap << vob) | local_offset).to(torch.int32)
     col_i32 = col_s[f].to(torch.int32)
@@ -135,7 +131,9 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
     values = values.to(dev)
 
     counts = indptr[1:] - indptr[:-1]
-    nnz = int(counts.sum().item())
+    nnz = indices.numel()
+    if values.numel() != nnz or indptr.numel() != num_rows + 1:
+        raise ValueError("CSR 行指针、列索引或值的长度不匹配")
     stats = {"nnz": nnz, "num_blocks": num_blocks, "num_pillars": 0,
              "dedup_removed": 0}
     if nnz == 0:
@@ -144,14 +142,14 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
                 torch.empty((0, 2), device=dev, dtype=torch.uint32),
                 values[:0].contiguous(), stats)
 
-    # 1) 展开 (blk, lr)。只展开**短的**源数组：blk 从 num_blocks 长的 arange 展开，
-    #    lr 从 num_rows 长的模式展开 —— 全程 int32，没有 nnz 长的 int64。
-    row_starts = torch.arange(num_blocks, device=dev, dtype=torch.int64) * block_rows
-    row_ends = torch.clamp(row_starts + block_rows, max=num_rows)
-    blk_counts = indptr[row_ends] - indptr[row_starts]
+    # 1) 按块展开。指定输出长度，避免为获取长度而同步 GPU。
+    boundaries = indptr[::block_rows]
+    if num_rows % block_rows:
+        boundaries = torch.cat((boundaries, indptr[-1:]))
+    blk_counts = boundaries[1:] - boundaries[:-1]
 
     blk = torch.repeat_interleave(
-        torch.arange(num_blocks, device=dev, dtype=torch.int32), blk_counts)
+        torch.arange(num_blocks, device=dev, dtype=torch.int32), blk_counts, output_size=nnz)
 
     # 2) 一次稳定排序，键只要 (blk, col)：CSR 是行主序，同一个 (blk, col) 组内
     #    的元素天然按 local_row 升序，稳定排序会保住它 —— 所以 lr 不必进键，
@@ -167,7 +165,7 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
     del key
     # lr 刻意放到排序之后再构造（实测峰值就在排序那一步）
     lr = torch.repeat_interleave(
-        (torch.arange(num_rows, device=dev, dtype=torch.int32) % block_rows), counts)
+        (torch.arange(num_rows, device=dev, dtype=torch.int32) % block_rows), counts, output_size=nnz)
     lr_s_all = lr[order]
     val_s_all = values[order]
 
@@ -179,27 +177,36 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
     stats["dedup_removed"] = nnz - n_kept
     t_sort = time.time()
 
-    skip_copy = (n_kept == nnz)          # 输入本来没有重复元：完全不用拷贝
-    if skip_copy:
+    # 稳定排序只改变块内次序，blk 已按块排序。
+    if n_kept == nnz:
         key_kept, lr_s, val_s = key_s, lr_s_all, val_s_all
+        blk_s = blk
     else:
         key_kept = key_s[keep].contiguous()
         lr_s = lr_s_all[keep].contiguous()
-        # CSR permits repeated coordinates. Sum their weights before bitmap packing.
-        group = keep.cumsum(0) - 1
+        blk_s = blk[keep]
+        order = order[keep]
+        # 将原始块边界映射到去重后的坐标，重复项的值相加。
+        prefix = torch.cat((indptr.new_zeros(1), keep.cumsum(0)))
+        boundaries = prefix[boundaries]
+        group = prefix[1:] - 1
         val_s = values.new_zeros(n_kept).index_add_(0, group, val_s_all)
+        del prefix, group
+    col_s = col32[order]
     del key_s, lr_s_all, val_s_all, keep, order, blk, lr
 
-    # blk / col 直接从键回推，省掉两次 gather
-    blk_s = (key_kept // num_cols).to(torch.int32).contiguous()
-    col_s = (key_kept - blk_s.to(key_kept.dtype) * num_cols).to(torch.int32).contiguous()
-
     # 4) pillar 边界：block 或 col 变化处
-    new_p = torch.ones(n_kept, device=dev, dtype=torch.bool)
-    new_p[1:] = (blk_s[1:] != blk_s[:-1]) | (col_s[1:] != col_s[:-1])
-    pillar_id = (torch.cumsum(new_p.to(torch.int32), 0) - 1).to(torch.int32).contiguous()
-    num_pillars = int(pillar_id[-1].item()) + 1
+    # 前缀长度多一位，令 prefix[0] = 0，空块也可直接读取。
+    starts = torch.empty(n_kept + 1, device=dev, dtype=torch.int32)
+    starts[0] = 0
+    starts[1] = 1
+    starts[2:] = key_kept[1:] != key_kept[:-1]
+    pillar_prefix = torch.cumsum(starts, 0, dtype=torch.int32)
+    pillar_id = pillar_prefix[1:] - 1
+    num_pillars = int(pillar_prefix[-1].item())
     stats["num_pillars"] = num_pillars
+    del key_kept, starts
+    value_offsets = boundaries.int().contiguous()
 
     # 5) 编码
     t_enc0 = time.time()
@@ -207,18 +214,12 @@ def csr_to_pcsr(indptr, indices, values, num_rows, num_cols,
         metadata, _ = _encode_torch(col_s, lr_s, blk_s, pillar_id,
                                     num_pillars, num_blocks, vob)
     else:
-        metadata, _ = _encode_triton(col_s, lr_s, blk_s, pillar_id,
-                                     num_pillars, num_blocks, vob)
+        metadata = _encode_triton(col_s, lr_s, blk_s, pillar_id,
+                                  num_pillars, value_offsets, vob)
     t_enc = time.time()
 
     # 6) block_offsets：(累计 pillar 数, 累计 value 数)
-    kept_per_block = torch.bincount(blk_s.long(), minlength=num_blocks)
-    value_end = torch.cumsum(kept_per_block, 0).to(torch.int32)
-    pil_per_block = torch.bincount(blk_s[new_p].long(), minlength=num_blocks)
-    pillar_end = torch.cumsum(pil_per_block, 0).to(torch.int32)
-    block_offsets = torch.zeros(num_blocks + 1, 2, device=dev, dtype=torch.int32)
-    block_offsets[1:, 0] = pillar_end
-    block_offsets[1:, 1] = value_end
+    block_offsets = torch.stack((pillar_prefix[boundaries], value_offsets), dim=1)
 
     stats["t_sort_ms"] = (t_sort - t0) * 1000
     stats["t_encode_ms"] = (t_enc - t_enc0) * 1000

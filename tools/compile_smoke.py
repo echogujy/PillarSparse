@@ -27,7 +27,7 @@ def main():
     target = targets[ap.parse_args().target]
     build(_atomic_encode_kernel,
           {arg: "*i32" for arg in _atomic_encode_kernel.arg_names if arg.endswith("_ptr")},
-          {"THREADS": 256}, target)
+          {"VOB": 16, "CHECK": True, "THREADS": 256}, target)
     structure = dict(offsets_ptr="*i32", meta_ptr="*u32")
     fp32_precision = "tf32x3" if target.backend == "cuda" else "ieee"
     for dtype, ptr, precision in [(tl.float16, "*fp16", ""), (tl.float32, "*fp32", fp32_precision)]:
