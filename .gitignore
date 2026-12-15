@@ -52,3 +52,4 @@ venv.bak/
 
 # Optional benchmark corpus
 benchmarks/data/extra/
+benchmarks/data/dac2026/

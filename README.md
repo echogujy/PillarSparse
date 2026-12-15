@@ -19,6 +19,54 @@ python benchmarks/bench_pillarsparse.py
 
 For an NVIDIA PyTorch environment that also needs upstream Triton, the installation extra is `.[triton,test]`. To include the original CUDA extensions, use `PILLARSPARSE_BUILD_CUDA=1 python -m pip install --no-build-isolation -e '.[test]'` with the CUDA toolkit and PyTorch already installed. [Native SM90 build and API](docs/native-sm90.md)
 
+## DAC 2026 matrices and C500 benchmarks
+
+[fetch_dac2026.py](benchmarks/fetch_dac2026.py) prepares the six operator graphs from the [PillarSparse paper](https://dl.acm.org/doi/10.1145/3770743.3804342). It needs Python 3.10+, curl and a CPU. Run from the repository root.
+
+```bash
+python -m pip install numpy scipy threadpoolctl
+python benchmarks/fetch_dac2026.py --list
+python benchmarks/fetch_dac2026.py DD com-amazon   # selected graphs
+python benchmarks/fetch_dac2026.py                 # all six operator graphs
+```
+
+The default root is `benchmarks/data/dac2026`. Use `--out DIR` to override it. Files in `raw/` are checked against pinned SHA-256 hashes before conversion. For an offline machine, run with `--download-only`, transfer `raw/` and repeat the same selection with `--offline`. A download-only run needs only Python and curl.
+
+- `mtx/` contains Matrix Market files. `csr/` contains SciPy CSR files with FP32 unit weights. Use `scipy.sparse.load_npz` to read them. TU graphs omit isolated nodes and retain ascending source IDs. Matrix Market symmetry is expanded when reading CSR.
+- `maps/` maps compact row indices to source IDs. `manifest.csv` records sources, dimensions, NNZ, pillar counts and checksums. `operators.txt` and `ogb.txt` list relative Matrix Market paths.
+- `--all` adds ogbn-arxiv and ogbn-products (about 1.56 GB extra download). The cache keeps only their directed edge lists. `--ss-index` also filters SuiteSparse metadata by the paper's size ranges. The resulting candidate list cannot account for baseline failures and does not download those matrices.
+
+With one visible GPU, run SpMM and weighted SDDMM against a CPU FP64 reference. Select a new output filename each time.
+
+```bash
+PYTHONPATH=. python benchmarks/bench_mixed_precision.py benchmarks/data/dac2026/mtx/DD.mtx \
+    --widths 128 --rows 16 --modes bf16 --out dd-bf16.csv
+```
+
+For C500, install the vendor PyTorch and Triton builds and a MACA SDK with mcSPARSE. The FP32 default on MACA is IEEE. Weighted SDDMM defaults to one warp on C500 with `torch.version.maca == "3.8.2.2"`. To compare against mcSPARSE and PyTorch, prepare the six graphs above and run the following in Bash with one C500 visible.
+
+```bash
+export DATA="$PWD/benchmarks/data/dac2026"
+export PYTHONPATH="$PWD:$PWD/benchmarks"
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+bash benchmarks/c500/build.sh
+scripts="$PWD/benchmarks/c500"
+out=$(mktemp -d)
+git show 5ee6864:pillar_sparse/triton/convert.py > "$out/baseline.py"
+(
+    set -e
+    cd "$out"
+    python "$scripts/bench_dac.py" --csv all.csv \
+        "$DATA"/csr/{DD,Yeast,OVCAR-8H,com-amazon,roadNet-CA,web-BerkStan}.npz
+    python "$scripts/check_spmm.py"
+    python "$scripts/summarize_dac.py"
+    python "$scripts/compare.py" baseline.py --rounds 21
+)
+echo "$out"
+```
+
+The summary expects the six graphs at width 128 and five rounds. Inspect `status` in `all.csv` for unsupported or incorrect paths, which are excluded from speedups. The separate conversion comparison requires the original converter from commit `5ee6864`. Use a checkout with that commit available.
+
 ## Use the Triton backend
 
 ```python
