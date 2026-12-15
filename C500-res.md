@@ -1,5 +1,7 @@
 # MetaX C500 上的 PillarSparse 实验记录
 
+后续实验见[三卡 Grouped PCSR SpMM 对照](benchmarks/results/grouped-spmm-20261215/README.md)，含自动调度、显式分组及六图逐轮数据。
+
 2026-12-15 · [Triton 代码与复测说明](https://github.com/echogujy/PillarSparse/tree/00be3ba0ec52699770a67d757711c0cd932a4e03) · [论文](https://dl.acm.org/doi/10.1145/3770743.3804342) · [矩阵下载脚本](benchmarks/fetch_dac2026.py)
 
 **六张论文算子图在 K=128 时，16 行 PCSR 均快于 8 行。** 相比 8 行，SpMM 和 SDDMM 的几何平均加速比分别为 1.70× 和 1.43×。本轮用 BF16 输入、FP32 累加和输出，论文采用 TF32。所有结果限于下述 C500 软件栈与输入。
