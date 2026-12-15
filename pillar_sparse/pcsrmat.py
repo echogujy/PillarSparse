@@ -349,7 +349,11 @@ class PillarCSRMatrix:
             "block_offsets 不是单调递增"
         vob = value_offset_bits(self.block_rows)
         # 注意: torch 的 uint32 不支持 rshift/位统计，先提升到 int64
-        packed = self.pcsr_pillar_metadata[:, 1].cpu().to(torch.int64)
+        # MACA cannot copy a strided uint32 column. Copy the packed pairs first.
+        metadata = self.pcsr_pillar_metadata
+        if getattr(torch.version, "maca", None) and metadata.is_cuda:
+            metadata = metadata.cpu()
+        packed = metadata[:, 1].cpu().to(torch.int64)
         bitmap = packed >> vob
         popcnt = torch.tensor([bin(int(b)).count("1") for b in bitmap], dtype=torch.long)
         per_block = (off[1:, 1] - off[:-1, 1]).cpu()

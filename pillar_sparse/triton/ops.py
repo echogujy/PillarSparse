@@ -61,6 +61,11 @@ def _check_device(pcsr, *inputs):
 def _resolve_precision(precision, in_dtype):
     if in_dtype != torch.float32:
         return ""
+    if getattr(torch.version, "maca", None):
+        # MetaX 3.8.2 lowers tf32x3 to an unsupported PTX conversion.
+        if precision == "tf32x3":
+            raise ValueError("MACA 上的 fp32 请使用 precision='ieee'")
+        return precision or "ieee"
     if torch.version.hip:
         if precision == "tf32x3":
             raise ValueError("ROCm 上的 fp32 请使用 precision='ieee'")
@@ -88,7 +93,7 @@ def spmm(pcsr: PillarCSRMatrix, dense: torch.Tensor, *,
             SM89 上 8 行 PCSR、宽度 256 的标准 FP32 配置默认用 16，其他配置用 32。
         block_dim: 每个 CTA 的输出列数（= gemm 的 N 维）。
         accum_dtype: mma 累积 dtype，**只能 fp32 或 fp16**（bf16 会编译失败）。
-        precision: fp32 输入在 CUDA 上默认使用 "tf32x3"，ROCm 上使用 "ieee"。
+        precision: fp32 输入在 NVIDIA 上默认使用 "tf32x3"，ROCm 和 MACA 上使用 "ieee"。
         out_dtype: 输出 dtype（与累积 dtype 解耦）。
     """
     cols = 32 if block_cols is None else block_cols
@@ -157,7 +162,7 @@ def spmv(pcsr: PillarCSRMatrix, x: torch.Tensor, *,
 # SDDMM
 # --------------------------------------------------------------------------- #
 def sddmm(pcsr: PillarCSRMatrix, d1: torch.Tensor, d2: torch.Tensor, *,
-          block_cols: int = 32, block_dim: int = 64, num_warps: int = 4,
+          block_cols: int = 32, block_dim: int = 64, num_warps: int | None = None,
           accum_dtype: torch.dtype = torch.float32, precision: str | None = None,
           out_dtype: torch.dtype | None = None,
           out: torch.Tensor | None = None, weighted: bool = False) -> torch.Tensor:
@@ -167,6 +172,12 @@ def sddmm(pcsr: PillarCSRMatrix, d1: torch.Tensor, d2: torch.Tensor, *,
     默认按存储位置采样，包括显式存储的零，与原有 TriPillar 调用兼容。
     """
     _check_tiles(block_cols, block_dim)
+    if num_warps is None:
+        # C500 with MACA 3.8.2.2 intermittently faults on repeated weighted
+        # launches at 4 warps. Keep explicit tuning overrides and other backends.
+        single_warp = (weighted and getattr(torch.version, "maca", None) == "3.8.2.2"
+                       and d1.is_cuda and "C500" in torch.cuda.get_device_name(d1.device))
+        num_warps = 1 if single_warp else 4
     M, N = pcsr.shape
     if d1.ndim != 2 or d1.shape[0] != M:
         raise ValueError(f"d1 应为 {M} 行的二维张量")

@@ -36,6 +36,15 @@ def to_torch_csr(m, dtype=torch.float32, device=DEV):
         torch.from_numpy(m.data).to(device).to(dtype), size=m.shape)
 
 
+def _spmm_reference(m, dense, dtype):
+    # MACA 3.8.2 GPU CSR mm can return NaNs even for finite FP64 inputs.
+    # Round the sparse values to the input precision, then accumulate on CPU.
+    if getattr(torch.version, "maca", None):
+        csr = to_torch_csr(m, dtype=dtype, device="cpu").double()
+        return torch.sparse.mm(csr, dense.cpu().double()).to(dense.device)
+    return torch.sparse.mm(to_torch_csr(m, dtype=dtype), dense.to(dtype))
+
+
 def rel(a, b):
     return ((a.double() - b.double()).abs().max()
             / b.abs().max().clamp_min(1e-9)).item()
@@ -118,7 +127,7 @@ def test_spmm_vs_torch(dt):
     K = 128
     B = torch.randn(512, K, device=DEV, dtype=dt)
     out = spmm(pcsr, B, block_cols=32, block_dim=64)
-    ref = torch.sparse.mm(to_torch_csr(m).to(dt), B).float()
+    ref = _spmm_reference(m, B, dt)
     tol = 5e-2 if dt == torch.float16 else 1e-4
     assert rel(out, ref) < tol
 
@@ -132,15 +141,14 @@ def test_spmm_fp32_default_accuracy():
     m = make_matrix(512, 512, 8, seed=4)
     pcsr, _ = PillarCSRMatrix.from_scipy(m, block_rows=16, device=DEV)
     B = torch.randn(512, 128, device=DEV)
-    csr64 = torch.sparse_csr_tensor(
-        torch.from_numpy(m.indptr.astype(np.int64)).to(DEV),
-        torch.from_numpy(m.indices.astype(np.int64)).to(DEV),
-        torch.from_numpy(m.data.astype(np.float64)).to(DEV), size=m.shape)
-    ref = torch.sparse.mm(csr64, B.double())
+    ref = _spmm_reference(m, B, torch.float64)
 
     default = spmm(pcsr, B, block_cols=32, block_dim=64)
     assert rel(default, ref) < 1e-5
-    if torch.version.hip:
+    if getattr(torch.version, "maca", None):
+        with pytest.raises(ValueError, match="MACA"):
+            spmm(pcsr, B, precision="tf32x3")
+    elif torch.version.hip:
         with pytest.raises(ValueError, match="ROCm"):
             spmm(pcsr, B, precision="tf32x3")
     else:
@@ -179,8 +187,14 @@ def test_sddmm_matches_sampled_addmm():
     rows, cols = _pcsr_rows_cols(pcsr)
     mine = torch.zeros(M, N, device=DEV)
     mine[rows, cols] = vals
-    ref = torch.sparse.sampled_addmm(
-        to_torch_csr(m), d1, d2.t().contiguous(), beta=0.0).to_dense()
+    # Keep the MACA sparse reference independent of the device sparse library.
+    if getattr(torch.version, "maca", None):
+        ref = torch.sparse.sampled_addmm(
+            to_torch_csr(m, torch.float64, "cpu"), d1.cpu().double(),
+            d2.cpu().double().t().contiguous(), beta=0.0).to_dense().to(DEV)
+    else:
+        ref = torch.sparse.sampled_addmm(
+            to_torch_csr(m), d1, d2.t().contiguous(), beta=0.0).to_dense()
     assert rel(mine, ref) < 1e-4
 
 
@@ -317,7 +331,7 @@ def test_edge_cases():
         pcsr.validate()
         B = torch.randn(N, 32, device=DEV, dtype=torch.float16)
         out = spmm(pcsr, B, block_cols=32, block_dim=32)
-        ref = torch.sparse.mm(to_torch_csr(m, torch.float16), B).float()
+        ref = _spmm_reference(m, B, torch.float16)
         assert rel(out, ref) < 5e-2
 
 
