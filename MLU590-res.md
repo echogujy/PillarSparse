@@ -1,5 +1,7 @@
 # MLU590-M9D 上的 PillarSparse BF16 初测
 
+[三卡同一批六图的详细报告](benchmarks/results/kernel-convert-0b4de6e/README.md) 包含 CSR 转换、SpMM、SDDMM、含转换的单次耗时及矩阵复用分析。
+
 后续实验见[三卡 Grouped PCSR SpMM 对照](benchmarks/results/grouped-spmm-20261215/README.md)，含自动调度、显式分组及六图逐轮数据。
 
 2026-12-15，单卡。使用 [Triton 开发版 00be3ba](https://github.com/echogujy/PillarSparse/tree/00be3ba0ec52699770a67d757711c0cd932a4e03) 加本轮实验补丁。保持 SpMM、SDDMM 与位图编码的 Triton 内核源码不变，在 Python 调用层适配 MLU。

@@ -1,5 +1,7 @@
 # 三种加速卡的 Grouped PCSR SpMM
 
+[三卡同一批六图的详细报告](../kernel-convert-0b4de6e/README.md) 包含 CSR 转换、SpMM、SDDMM、含转换的单次耗时及矩阵复用分析。
+
 2026-12-15 · 代码分支 `feat/triton-backend` 的 `0b4de6e` · 单卡 · PCSR16 · BF16 权值和特征 · FP32 累加及输出 · K=128
 
 同一份 Triton 内核可以覆盖三张卡。最优分组大小不同，保留通用内核作为回退。下表按每种设备六图几何平均选择一组固定参数。加速比为本轮同卡通用内核耗时除以对应配置耗时，未与 PyTorch 或厂商库重新对比。
