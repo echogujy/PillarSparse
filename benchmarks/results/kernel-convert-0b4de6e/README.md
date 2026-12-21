@@ -1,5 +1,9 @@
 # 三卡六图实测 | PillarCSR 转换、SpMM 与 SDDMM
 
+**[厂商库与 PyTorch Sparse 对照表](../sparse-baselines/README.md)** · [逐图 CSV](../sparse-baselines/baseline.csv)
+
+配套报告按历史同轮结果对比各卡的 SpMM、SDDMM、转换和复用次数。下文为统一输入下的三卡复测，两组数据独立统计。
+
 **三卡使用完全相同的六份 CSR 和 BF16 特征。** 每张图分别比对 CSR 文件、PCSR8 和 PCSR16 的 pillar 元数据、特征 X 和 Y，共 30 组 SHA-256，三卡逐项一致。全部行块偏移、列号、位图、权值也通过 CPU 参考检查。详见[哈希对照](hashes.csv)。
 
 代码为 [PillarSparse 0b4de6e](https://github.com/echogujy/PillarSparse/tree/0b4de6ee4cad6964b6f32b7c411e4ae78997874b)。单卡，特征宽度 128，算子使用 16 行 PCSR、BF16 输入、FP32 累加和输出。**时间均为 ms，越低越好。** 时间汇总对六张图等权取几何平均。
